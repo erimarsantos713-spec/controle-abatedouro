@@ -402,7 +402,13 @@ function load(){try{const d=localStorage.getItem('abatedouro_v2');if(d){records=
 function seedData(){records=SEED.map(s=>({id:uid(),date:s[0],total:s[1],machos:s[2]??null,femeas:s[3]??null,obs:''}));save()}
 function save(){
   try{localStorage.setItem('abatedouro_v2',JSON.stringify(records))}catch{}
-  if(fbDB&&!fbSyncing){fbDB.collection('app').doc('data').set({records:records,updated:Date.now()}).catch(function(e){console.error('Firestore:',e)})}
+  if(fbDB&&!fbSyncing){
+    fbDB.collection('app').doc('data').set({records:records,updated:Date.now()}).catch(function(e){
+      console.error('Firestore:',e);
+      toast('Erro ao sincronizar. Verifique sua conexao.');
+      updateCloudUI('err','Falha na sincronizacao');
+    });
+  }
 }
 
 function byMonth(y,m){return records.filter(r=>{const d=new Date(r.date+'T00:00:00');return d.getFullYear()===y&&d.getMonth()===m}).sort((a,b)=>a.date.localeCompare(b.date))}
@@ -459,6 +465,7 @@ function connectFirebase(cfg){
   try{
     firebase.initializeApp(cfg);
     fbDB=firebase.firestore();
+    fbDB.enablePersistence({synchronizeTabs:true}).catch(function(e){console.log('Persistence:',e.code)});
 
     fbDB.collection('app').doc('data').onSnapshot(function(doc){
       if(doc.exists&&doc.data().records){
