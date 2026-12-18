@@ -400,10 +400,36 @@ let fbDB=null,fbSyncing=false;
 function uid(){try{return crypto.randomUUID()}catch{return Date.now().toString(36)+Math.random().toString(36).slice(2,8)}}
 function load(){try{const d=localStorage.getItem('abatedouro_v2');if(d){records=JSON.parse(d);return}}catch{}seedData()}
 function seedData(){records=SEED.map(s=>({id:uid(),date:s[0],total:s[1],machos:s[2]??null,femeas:s[3]??null,obs:''}));save()}
-function save(){
+function saveLocal(){
   try{localStorage.setItem('abatedouro_v2',JSON.stringify(records))}catch{}
+}
+function syncRecord(rec){
+  saveLocal();
   if(fbDB&&!fbSyncing){
-    fbDB.collection('app').doc('data').set({records:records,updated:Date.now()}).catch(function(e){
+    fbDB.collection('records').doc(rec.id).set(rec).catch(function(e){
+      console.error('Firestore:',e);
+      toast('Erro ao sincronizar. Verifique sua conexao.');
+      updateCloudUI('err','Falha na sincronizacao');
+    });
+  }
+}
+function deleteRecord(id){
+  records=records.filter(function(r){return r.id!==id});
+  saveLocal();
+  if(fbDB){
+    fbDB.collection('records').doc(id).delete().catch(function(e){
+      console.error('Firestore delete:',e);
+    });
+  }
+}
+function save(){
+  saveLocal();
+  if(fbDB&&!fbSyncing){
+    var batch=fbDB.batch();
+    records.forEach(function(r){
+      batch.set(fbDB.collection('records').doc(r.id),r);
+    });
+    batch.commit().catch(function(e){
       console.error('Firestore:',e);
       toast('Erro ao sincronizar. Verifique sua conexao.');
       updateCloudUI('err','Falha na sincronizacao');
@@ -467,22 +493,36 @@ function connectFirebase(cfg){
     fbDB=firebase.firestore();
     fbDB.enablePersistence({synchronizeTabs:true}).catch(function(e){console.log('Persistence:',e.code)});
 
-    fbDB.collection('app').doc('data').onSnapshot(function(doc){
-      if(doc.exists&&doc.data().records){
-        fbSyncing=true;
-        records=doc.data().records;
-        try{localStorage.setItem('abatedouro_v2',JSON.stringify(records))}catch(e){}
-        render();
-        fbSyncing=false;
-      }
+    fbDB.collection('records').onSnapshot(function(snapshot){
+      fbSyncing=true;
+      snapshot.docChanges().forEach(function(change){
+        var rec=change.doc.data();
+        rec.id=change.doc.id;
+        if(change.type==='added'||change.type==='modified'){
+          var idx=records.findIndex(function(r){return r.id===rec.id});
+          if(idx>=0)records[idx]=rec; else records.push(rec);
+        }else if(change.type==='removed'){
+          records=records.filter(function(r){return r.id!==rec.id});
+        }
+      });
+      saveLocal();
+      render();
+      fbSyncing=false;
     },function(err){
       console.error('Firestore listen error:',err);
       updateCloudUI('err','Erro: '+err.message);
     });
 
     fbDB.collection('app').doc('data').get().then(function(doc){
-      if(!doc.exists&&records.length){
-        fbDB.collection('app').doc('data').set({records:records,updated:Date.now()});
+      if(doc.exists&&doc.data().records&&doc.data().records.length){
+        var oldRecs=doc.data().records;
+        var batch=fbDB.batch();
+        oldRecs.forEach(function(r){
+          if(r.id)batch.set(fbDB.collection('records').doc(r.id),r);
+        });
+        batch.commit().then(function(){
+          fbDB.collection('app').doc('data').delete();
+        });
       }
       updateCloudUI('on');
       toast('Conectado a nuvem!');
@@ -490,6 +530,18 @@ function connectFirebase(cfg){
       updateCloudUI('err','Erro: '+err.message);
       toast('Erro ao conectar: '+err.message);
     });
+
+    if(records.length){
+      fbDB.collection('records').get().then(function(snapshot){
+        if(snapshot.empty){
+          var batch=fbDB.batch();
+          records.forEach(function(r){
+            batch.set(fbDB.collection('records').doc(r.id),r);
+          });
+          batch.commit();
+        }
+      });
+    }
 
     saveFBConfig(cfg);
     return true;
@@ -591,7 +643,7 @@ function cardHTML(r){
 }
 
 function bindCards(container){
-  container.querySelectorAll('.btn-del').forEach(btn=>{btn.addEventListener('click',e=>{e.stopPropagation();const card=btn.closest('.record-card');const id=btn.dataset.del;const conf=document.createElement('div');conf.className='confirm-del';conf.innerHTML='<span>Excluir?</span><button class="yes">Sim</button><button class="no">Nao</button>';card.appendChild(conf);conf.querySelector('.yes').addEventListener('click',ev=>{ev.stopPropagation();records=records.filter(r=>r.id!==id);save();render();toast('Registro excluido')});conf.querySelector('.no').addEventListener('click',ev=>{ev.stopPropagation();conf.remove()})})});
+  container.querySelectorAll('.btn-del').forEach(btn=>{btn.addEventListener('click',e=>{e.stopPropagation();const card=btn.closest('.record-card');const id=btn.dataset.del;const conf=document.createElement('div');conf.className='confirm-del';conf.innerHTML='<span>Excluir?</span><button class="yes">Sim</button><button class="no">Nao</button>';card.appendChild(conf);conf.querySelector('.yes').addEventListener('click',ev=>{ev.stopPropagation();deleteRecord(id);render();toast('Registro excluido')});conf.querySelector('.no').addEventListener('click',ev=>{ev.stopPropagation();conf.remove()})})});
   container.querySelectorAll('.record-card').forEach(card=>{card.addEventListener('click',()=>{const r=records.find(x=>x.id===card.dataset.id);if(r)openModal(r)})});
 }
 
@@ -864,9 +916,10 @@ function saveRecord(){
   const obs=document.getElementById('f-obs').value.trim();
   if(!date||isNaN(total)||total<1)return;
   if(machos!=null&&femeas!=null&&machos+femeas!==total){const w=document.getElementById('form-warn');w.textContent='Machos ('+machos+') + Femeas ('+femeas+') = '+(machos+femeas)+', diferente do total ('+total+')';w.hidden=false}
-  if(editId){const r=records.find(x=>x.id===editId);if(r){r.date=date;r.total=total;r.machos=machos;r.femeas=femeas;r.obs=obs}toast('Registro atualizado')}
-  else{records.push({id:uid(),date,total,machos,femeas,obs});toast('Registro adicionado')}
-  save();
+  var rec;
+  if(editId){rec=records.find(x=>x.id===editId);if(rec){rec.date=date;rec.total=total;rec.machos=machos;rec.femeas=femeas;rec.obs=obs}toast('Registro atualizado')}
+  else{rec={id:uid(),date,total,machos,femeas,obs};records.push(rec);toast('Registro adicionado')}
+  syncRecord(rec);
   const d=new Date(date+'T00:00:00');
   if(d.getFullYear()!==curYear||d.getMonth()!==curMonth)setMonth(d.getFullYear(),d.getMonth());else render();
   closeModal();
